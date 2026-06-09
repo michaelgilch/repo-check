@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""repo-check - report local git repos that are out of sync.
+
+Two commands:
+  run    Local working-tree status only — instant, no network. Reports
+         ahead/behind from the last-known remote refs. Use this for manual
+         checks and for anything that reads often.
+  fetch  Refresh remote-tracking refs first (rate-limited, see [fetch]), then
+         report. Slower; meant for a scheduled/background run.
+
+Both write ~/.local/state/repo-check/report.json (the public contract). It
+always carries a `fetched_at` timestamp so consumers can show how fresh the
+remote (ahead/behind) data is.
+
+Network access (git fetch) is deliberately gentle and rate-limited so a run
+never floods a remote. See [fetch] in config.example.toml.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime
+import json
+import os
+import pathlib
+import random
+import re
+import subprocess
+import sys
+import time
+import tomllib
+
+CONFIG_PATH = pathlib.Path(
+    os.environ.get("REPO_CHECK_CONFIG", "~/.config/repo-check/config.toml")
+).expanduser()
+STATE_DIR = pathlib.Path(
+    os.environ.get("REPO_CHECK_STATE", "~/.local/state/repo-check")
+).expanduser()
+
+DEFAULTS = {
+    "scan_dirs": [],
+    "exclude": [],
+    "fetch": {
+        # Throttle for the `fetch` command. Gentle by default: a short sleep
+        # (+ jitter) after every fetch paces the run; a few dozen github
+        # fetches at this rate is trivial.
+        "delay": 0.5,
+        "jitter": 0.5,
+        "timeout": 15.0,
+    },
+}
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config(path: pathlib.Path) -> dict:
+    cfg = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+           for k, v in DEFAULTS.items()}
+    if path.exists():
+        with path.open("rb") as fh:
+            cfg = deep_merge(cfg, tomllib.load(fh))
+    else:
+        print(f"warning: no config at {path} (using defaults; nothing to scan)",
+              file=sys.stderr)
+    return cfg
+
+
+# --------------------------------------------------------------------------- #
+# Discovery
+# --------------------------------------------------------------------------- #
+def expand(p: str) -> pathlib.Path:
+    return pathlib.Path(os.path.expandvars(os.path.expanduser(p)))
+
+
+def is_repo(d: pathlib.Path) -> bool:
+    # .git is a dir in normal repos, a file in worktrees/submodules.
+    return (d / ".git").exists()
+
+
+def discover(cfg: dict) -> list[pathlib.Path]:
+    found: dict[pathlib.Path, None] = {}  # ordered set
+    excludes = [expand(e) for e in cfg["exclude"]]
+
+    def excluded(path: pathlib.Path) -> bool:
+        s = str(path)
+        return any(path == e or s.startswith(str(e) + os.sep) or path.match(str(e))
+                   for e in excludes)
+
+    # One list. Each entry is walked: os.walk visits the entry first, so a path
+    # that IS a repo is detected at the top and pruned (added, not descended);
+    # a plain directory is scanned recursively for repos inside it. (The legacy
+    # `repos` key is still folded in if an old config has it.)
+    entries = list(cfg["scan_dirs"]) + list(cfg.get("repos", []))
+    for entry in entries:
+        base = expand(entry)
+        if not base.is_dir():
+            print(f"warning: scan_dir not found: {base}", file=sys.stderr)
+            continue
+        for dirpath, dirnames, _ in os.walk(base):
+            d = pathlib.Path(dirpath)
+            if excluded(d):
+                dirnames[:] = []
+                continue
+            if is_repo(d):
+                found.setdefault(d.resolve(), None)
+                dirnames[:] = []  # don't descend into a repo
+                continue
+            # skip hidden / heavy dirs to keep the walk cheap
+            dirnames[:] = [n for n in dirnames if n not in {".git", "node_modules"}]
+
+    return list(found)
+
+
+# --------------------------------------------------------------------------- #
+# Git
+# --------------------------------------------------------------------------- #
+def git(repo: pathlib.Path, *args: str, timeout: float | None = None) -> tuple[int, str]:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return r.returncode, r.stdout
+    except subprocess.TimeoutExpired:
+        return 124, ""
+
+
+@dataclasses.dataclass
+class Status:
+    path: pathlib.Path
+    branch: str = ""
+    upstream: str | None = None
+    detached: bool = False
+    no_commits: bool = False
+    staged: int = 0
+    unstaged: int = 0
+    untracked: int = 0
+    conflicts: int = 0
+    ahead: int = 0
+    behind: int = 0
+    stash: int = 0
+    error: str | None = None
+    notes: list[str] = dataclasses.field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return self.path.name
+
+    @property
+    def dirty(self) -> bool:
+        """True if the repo is anything other than fully in sync."""
+        return bool(
+            self.error
+            or self.conflicts
+            or self.detached
+            or self.staged
+            or self.unstaged
+            or self.untracked
+            or self.ahead
+            or self.behind
+            or self.stash
+            or (self.upstream is None and not self.no_commits)
+        )
+
+    def short(self) -> str:
+        """Compact one-line status for human display."""
+        if self.error:
+            return f"error: {self.error}"
+        bits = []
+        if self.staged:
+            bits.append(f"+{self.staged}")
+        if self.unstaged:
+            bits.append(f"~{self.unstaged}")
+        if self.untracked:
+            bits.append(f"?{self.untracked}")
+        if self.conflicts:
+            bits.append(f"!{self.conflicts}")
+        if self.ahead:
+            bits.append(f"↑{self.ahead}")
+        if self.behind:
+            bits.append(f"↓{self.behind}")
+        if self.stash:
+            bits.append(f"⚑{self.stash}")
+        if self.detached:
+            bits.append("detached")
+        elif self.upstream is None and not self.no_commits:
+            bits.append("no-upstream")
+        return " ".join(bits) or "clean"
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "path": str(self.path),
+            "dirty": self.dirty,
+            "short": self.short(),
+            "branch": self.branch,
+            "upstream": self.upstream,
+            "detached": self.detached,
+            "no_commits": self.no_commits,
+            "staged": self.staged,
+            "unstaged": self.unstaged,
+            "untracked": self.untracked,
+            "conflicts": self.conflicts,
+            "ahead": self.ahead,
+            "behind": self.behind,
+            "stash": self.stash,
+            "notes": self.notes,
+            "error": self.error,
+        }
+
+
+BRANCH_RE = re.compile(
+    r"^## (?:(?P<det>HEAD \(no branch\))|"
+    r"(?:No commits yet on (?P<empty>\S+))|"
+    r"(?P<branch>[^.\s]+)(?:\.\.\.(?P<up>\S+))?)"
+    r"(?: \[(?P<track>[^\]]+)\])?"
+)
+
+
+def parse_status(text: str, st: Status) -> None:
+    for line in text.splitlines():
+        if line.startswith("## "):
+            m = BRANCH_RE.match(line)
+            if not m:
+                continue
+            if m.group("det"):
+                st.detached = True
+            elif m.group("empty"):
+                st.branch = m.group("empty")
+                st.no_commits = True
+            else:
+                st.branch = m.group("branch") or ""
+                st.upstream = m.group("up")
+            track = m.group("track")
+            if track:
+                a = re.search(r"ahead (\d+)", track)
+                b = re.search(r"behind (\d+)", track)
+                if a:
+                    st.ahead = int(a.group(1))
+                if b:
+                    st.behind = int(b.group(1))
+            continue
+        xy = line[:2]
+        if xy == "??":
+            st.untracked += 1
+        elif "U" in xy or xy in ("DD", "AA"):
+            st.conflicts += 1
+        else:
+            if xy[0] != " ":
+                st.staged += 1
+            if xy[1] != " ":
+                st.unstaged += 1
+
+
+def analyze(repo: pathlib.Path, fetch: dict, do_fetch: bool) -> Status:
+    st = Status(path=repo)
+
+    if do_fetch:
+        code, _ = git(repo, "fetch", "--quiet", "--no-tags",
+                      timeout=fetch["timeout"])
+        if code == 124:
+            st.notes.append("fetch timed out")
+        elif code != 0:
+            st.notes.append("fetch failed")
+        # Politeness delay (+ jitter) between any two fetches.
+        time.sleep(fetch["delay"] + random.uniform(0, fetch["jitter"]))
+
+    code, out = git(repo, "status", "--porcelain", "--branch")
+    if code != 0:
+        st.error = "git status failed"
+        return st
+    parse_status(out, st)
+
+    code, out = git(repo, "stash", "list")
+    if code == 0:
+        st.stash = len([ln for ln in out.splitlines() if ln.strip()])
+
+    return st
+
+
+# --------------------------------------------------------------------------- #
+# Output
+# --------------------------------------------------------------------------- #
+def prior_fetched_at() -> str | None:
+    """The fetched_at from the last report, so status-only runs carry it forward."""
+    p = STATE_DIR / "report.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text()).get("summary", {}).get("fetched_at")
+    except (OSError, ValueError):
+        return None
+
+
+def build_report(results: list[Status], did_fetch: bool) -> dict:
+    """The public contract consumed by report.json and --json."""
+    dirty = [r for r in results if r.dirty]
+    generated = now_iso()
+    return {
+        "summary": {
+            "total": len(results),
+            "dirty": len(dirty),
+            "clean": len(results) - len(dirty),
+            "generated_at": generated,
+            # When the ahead/behind data was last refreshed from remotes.
+            "fetched_at": generated if did_fetch else prior_fetched_at(),
+            "fetched": did_fetch,
+        },
+        "repos": [r.to_dict() for r in results],
+    }
+
+
+def write_state(report: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    (STATE_DIR / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+def render_text(report: dict, show_all: bool) -> str:
+    s = report["summary"]
+    repos = report["repos"]
+    dirty = [r for r in repos if r["dirty"]]
+    fa = s.get("fetched_at")
+    freshness = (f"Remote (ahead/behind) data as of {fa}."
+                 if fa else "Remote data never fetched — run `repo-check fetch`.")
+    lines = [f"Scanned {s['total']} repos — {s['dirty']} need attention, "
+             f"{s['clean']} clean.", freshness, ""]
+    for r in sorted(dirty, key=lambda r: r["path"]):
+        lines.append(f"  {r['short']:<28} {r['path']}")
+        for n in r["notes"]:
+            lines.append(f"      ! {n}")
+    if not dirty:
+        lines.append("  ✓ everything is in sync.")
+    if show_all:
+        clean = sorted((r for r in repos if not r["dirty"]), key=lambda r: r["path"])
+        if clean:
+            lines.append("")
+            lines.append("Clean:")
+            lines += [f"  {'clean':<28} {r['path']}" for r in clean]
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Report git repos that are out of sync.")
+    ap.add_argument("command", nargs="?", default="run",
+                    choices=["run", "fetch", "list"],
+                    help="run: local status only, instant (default). "
+                         "fetch: refresh remotes first (throttled). "
+                         "list: just list discovered repos.")
+    ap.add_argument("--json", action="store_true", help="emit the report as JSON")
+    ap.add_argument("--all", action="store_true", help="also show clean repos (text)")
+    ap.add_argument("--config", type=pathlib.Path, default=CONFIG_PATH)
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    repos = discover(cfg)
+
+    if args.command == "list":
+        for r in repos:
+            print(r)
+        return 0
+
+    do_fetch = args.command == "fetch"
+    results = [analyze(r, cfg["fetch"], do_fetch) for r in repos]
+
+    report = build_report(results, did_fetch=do_fetch)
+    write_state(report)
+
+    if args.json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(render_text(report, show_all=args.all))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

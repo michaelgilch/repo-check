@@ -1,0 +1,17 @@
+# Example systemd user service for the bare tool (journal output only, no
+# desktop integration). Copy to ~/.config/systemd/user/ with a matching .timer
+# if you just want scheduled checks logged to the journal.
+#
+# Michael's desktop setup does NOT use this — it runs repo-check-notify via
+# units in ~/dotfiles/systemd/user/ instead (see that repo).
+
+[Unit]
+Description=Check local git repos for uncommitted/unsynced changes
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+# `fetch` refreshes remote-tracking refs (throttled) so ahead/behind is fresh.
+# Use `run` instead if you only want local working-tree status, no network.
+ExecStart=%h/.local/bin/repo-check fetch
+TimeoutStartSec=20min

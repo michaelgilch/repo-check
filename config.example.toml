@@ -1,0 +1,32 @@
+# repo-check configuration
+# Lives at ~/.config/repo-check/config.toml (override with $REPO_CHECK_CONFIG).
+
+# Where to find repos. Each entry is handled by what it is:
+#   - a directory of repos -> scanned RECURSIVELY (descent stops at each repo)
+#   - a git repo itself     -> added directly, not traversed
+# So you can mix parent dirs and individual repos in one list.
+scan_dirs = [
+    "~/git",            # dir of repos -> recursive
+    "~/external-pkgs",  # dir of repos -> recursive
+    "~/arch-config",    # a repo -> added as-is
+    "~/dotfiles",       # a repo -> added as-is
+]
+
+# Absolute paths or glob patterns to skip (matched against the repo path).
+exclude = [
+    # "~/git/some-huge-vendor-repo",
+]
+
+# Throttle for the `fetch` command only. `repo-check run` never touches the
+# network, so these don't affect manual/instant checks.
+[fetch]
+# Seconds to sleep after every fetch (politeness).
+delay = 0.5
+# Random extra 0..jitter seconds added to each delay (breaks lockstep).
+jitter = 0.5
+# Per-fetch timeout in seconds; a slow/hanging remote is skipped, not retried.
+timeout = 15.0
+
+# Notifications are NOT configured here. This tool only writes
+# ~/.local/state/repo-check/report.json. Desktop integration (polybar alert,
+# jgmenu) lives separately in ~/dotfiles and consumes that file.
