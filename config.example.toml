@@ -20,7 +20,7 @@ exclude = [
 # Throttle for the `fetch` command only. `repo-check run` never touches the
 # network, so these don't affect manual/instant checks.
 [fetch]
-# Seconds to sleep after every fetch (politeness).
+# Seconds to sleep between fetches (politeness).
 delay = 0.5
 # Random extra 0..jitter seconds added to each delay (breaks lockstep).
 jitter = 0.5

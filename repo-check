@@ -6,11 +6,14 @@ Two commands:
          ahead/behind from the last-known remote refs. Use this for manual
          checks and for anything that reads often.
   fetch  Refresh remote-tracking refs first (rate-limited, see [fetch]), then
-         report. Slower; meant for a scheduled/background run.
+         report. Slower; meant for a scheduled/background run. Optional repo
+         targets (by path or name) restrict the refresh to just those repos;
+         the report still covers everything.
 
 Both write ~/.local/state/repo-check/report.json (the public contract). It
 always carries a `fetched_at` timestamp so consumers can show how fresh the
-remote (ahead/behind) data is.
+remote (ahead/behind) data is; each repo also carries its own `fetched_at`
+so targeted refreshes are tracked individually.
 
 Network access (git fetch) is deliberately gentle and rate-limited so a run
 never floods a remote. See [fetch] in config.example.toml.
@@ -43,7 +46,7 @@ DEFAULTS = {
     "exclude": [],
     "fetch": {
         # Throttle for the `fetch` command. Gentle by default: a short sleep
-        # (+ jitter) after every fetch paces the run; a few dozen github
+        # (+ jitter) between fetches paces the run; a few dozen github
         # fetches at this rate is trivial.
         "delay": 0.5,
         "jitter": 0.5,
@@ -126,6 +129,33 @@ def discover(cfg: dict) -> list[pathlib.Path]:
     return list(found)
 
 
+def match_targets(
+    repos: list[pathlib.Path], targets: list[str]
+) -> tuple[set[pathlib.Path], list[str]]:
+    """Match user-supplied fetch targets against discovered repos.
+
+    A target may be a path (expanded and resolved, so `.` works from inside a
+    repo) or a bare repo name; a name may match several repos.
+
+    Args:
+        repos: Discovered repo paths (already resolved).
+        targets: Target strings as given on the command line.
+
+    Returns:
+        (matched repo paths, targets that matched nothing).
+    """
+    matched: set[pathlib.Path] = set()
+    missing: list[str] = []
+    for target in targets:
+        as_path = expand(target).resolve()
+        hits = [r for r in repos if r == as_path or r.name == target]
+        if hits:
+            matched.update(hits)
+        else:
+            missing.append(target)
+    return matched, missing
+
+
 # --------------------------------------------------------------------------- #
 # Git
 # --------------------------------------------------------------------------- #
@@ -154,6 +184,7 @@ class Status:
     ahead: int = 0
     behind: int = 0
     stash: int = 0
+    fetched_at: str | None = None
     error: str | None = None
     notes: list[str] = dataclasses.field(default_factory=list)
 
@@ -219,6 +250,9 @@ class Status:
             "ahead": self.ahead,
             "behind": self.behind,
             "stash": self.stash,
+            # When this repo's remote refs were last refreshed (carried
+            # forward from the prior report when this run didn't fetch it).
+            "fetched_at": self.fetched_at,
             "notes": self.notes,
             "error": self.error,
         }
@@ -273,12 +307,12 @@ def analyze(repo: pathlib.Path, fetch: dict, do_fetch: bool) -> Status:
     if do_fetch:
         code, _ = git(repo, "fetch", "--quiet", "--no-tags",
                       timeout=fetch["timeout"])
-        if code == 124:
+        if code == 0:
+            st.fetched_at = now_iso()
+        elif code == 124:
             st.notes.append("fetch timed out")
-        elif code != 0:
+        else:
             st.notes.append("fetch failed")
-        # Politeness delay (+ jitter) between any two fetches.
-        time.sleep(fetch["delay"] + random.uniform(0, fetch["jitter"]))
 
     code, out = git(repo, "status", "--porcelain", "--branch")
     if code != 0:
@@ -296,32 +330,53 @@ def analyze(repo: pathlib.Path, fetch: dict, do_fetch: bool) -> Status:
 # --------------------------------------------------------------------------- #
 # Output
 # --------------------------------------------------------------------------- #
-def prior_fetched_at() -> str | None:
-    """The fetched_at from the last report, so status-only runs carry it forward."""
+def load_prior_report() -> dict:
+    """The last written report ({} if none), so freshness carries forward."""
     p = STATE_DIR / "report.json"
-    if not p.exists():
-        return None
     try:
-        return json.loads(p.read_text()).get("summary", {}).get("fetched_at")
+        return json.loads(p.read_text())
     except (OSError, ValueError):
-        return None
+        return {}
 
 
-def build_report(results: list[Status], did_fetch: bool) -> dict:
-    """The public contract consumed by report.json and --json."""
-    dirty = [r for r in results if r.dirty]
+def build_report(results: list[Status], did_fetch_all: bool) -> dict:
+    """The public contract consumed by report.json and --json.
+
+    Args:
+        results: One Status per discovered repo. A repo this run fetched has
+            its fetched_at set; the rest inherit theirs from the prior report.
+        did_fetch_all: True only when this run fetched every repo; that is the
+            only case that advances the summary-level fetched_at.
+    """
+    prior = load_prior_report()
+    prior_summary_fetched_at = prior.get("summary", {}).get("fetched_at")
+    # Reports written before the per-repo field existed fall back to their
+    # summary-level fetched_at (a full fetch covered every repo back then).
+    prior_repo_fetched_at = {
+        r["path"]: r.get("fetched_at", prior_summary_fetched_at)
+        for r in prior.get("repos", []) if "path" in r
+    }
+    repo_dicts = []
+    for st in results:
+        d = st.to_dict()
+        if d["fetched_at"] is None:
+            d["fetched_at"] = prior_repo_fetched_at.get(d["path"])
+        repo_dicts.append(d)
+
+    dirty = [d for d in repo_dicts if d["dirty"]]
     generated = now_iso()
     return {
         "summary": {
-            "total": len(results),
+            "total": len(repo_dicts),
             "dirty": len(dirty),
-            "clean": len(results) - len(dirty),
+            "clean": len(repo_dicts) - len(dirty),
             "generated_at": generated,
-            # When the ahead/behind data was last refreshed from remotes.
-            "fetched_at": generated if did_fetch else prior_fetched_at(),
-            "fetched": did_fetch,
+            # When ALL ahead/behind data was last refreshed from remotes;
+            # targeted refreshes only advance the per-repo fetched_at.
+            "fetched_at": generated if did_fetch_all else prior_summary_fetched_at,
+            "fetched": did_fetch_all,
         },
-        "repos": [r.to_dict() for r in results],
+        "repos": repo_dicts,
     }
 
 
@@ -330,13 +385,20 @@ def write_state(report: dict) -> None:
     (STATE_DIR / "report.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
-def render_text(report: dict, show_all: bool) -> str:
+def render_text(report: dict, show_all: bool, refreshed: int = 0) -> str:
+    """Human-readable report; `refreshed` is how many repos a targeted
+    (partial) fetch just refreshed, 0 for run/full-fetch."""
     s = report["summary"]
     repos = report["repos"]
     dirty = [r for r in repos if r["dirty"]]
     fa = s.get("fetched_at")
-    freshness = (f"Remote (ahead/behind) data as of {fa}."
-                 if fa else "Remote data never fetched — run `repo-check fetch`.")
+    if refreshed:
+        freshness = (f"Refreshed {refreshed} of {s['total']} repos just now; "
+                     f"other remote data as of {fa or 'never'}.")
+    elif fa:
+        freshness = f"Remote (ahead/behind) data as of {fa}."
+    else:
+        freshness = "Remote data never fetched — run `repo-check fetch`."
     lines = [f"Scanned {s['total']} repos — {s['dirty']} need attention, "
              f"{s['clean']} clean.", freshness, ""]
     for r in sorted(dirty, key=lambda r: r["path"]):
@@ -364,10 +426,16 @@ def main() -> int:
                     help="run: local status only, instant (default). "
                          "fetch: refresh remotes first (throttled). "
                          "list: just list discovered repos.")
+    ap.add_argument("targets", nargs="*", metavar="repo",
+                    help="with fetch: refresh only these repos, each given as "
+                         "a path or a repo name (default: all)")
     ap.add_argument("--json", action="store_true", help="emit the report as JSON")
     ap.add_argument("--all", action="store_true", help="also show clean repos (text)")
     ap.add_argument("--config", type=pathlib.Path, default=CONFIG_PATH)
     args = ap.parse_args()
+
+    if args.targets and args.command != "fetch":
+        ap.error("repo targets only apply to the `fetch` command")
 
     cfg = load_config(args.config)
     repos = discover(cfg)
@@ -378,15 +446,36 @@ def main() -> int:
         return 0
 
     do_fetch = args.command == "fetch"
-    results = [analyze(r, cfg["fetch"], do_fetch) for r in repos]
+    to_fetch = set(repos)
+    if do_fetch and args.targets:
+        to_fetch, missing = match_targets(repos, args.targets)
+        if missing:
+            print(f"error: no discovered repo matches: {', '.join(missing)}",
+                  file=sys.stderr)
+            print("hint: `repo-check list` shows discovered repos",
+                  file=sys.stderr)
+            return 1
 
-    report = build_report(results, did_fetch=do_fetch)
+    fetch_cfg = cfg["fetch"]
+    results = []
+    fetched_any = False
+    for repo in repos:
+        fetch_this = do_fetch and repo in to_fetch
+        if fetch_this and fetched_any:
+            # Politeness delay (+ jitter) between any two fetches.
+            time.sleep(fetch_cfg["delay"] + random.uniform(0, fetch_cfg["jitter"]))
+        results.append(analyze(repo, fetch_cfg, fetch_this))
+        fetched_any = fetched_any or fetch_this
+
+    partial = do_fetch and to_fetch != set(repos)
+    report = build_report(results, did_fetch_all=do_fetch and not partial)
     write_state(report)
 
     if args.json:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
-        sys.stdout.write(render_text(report, show_all=args.all))
+        sys.stdout.write(render_text(report, show_all=args.all,
+                                     refreshed=len(to_fetch) if partial else 0))
     return 0
 
 

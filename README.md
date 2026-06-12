@@ -50,17 +50,24 @@ Only ahead/behind needs the network, so the two are split into separate
 commands:
 
 ```bash
-repo-check run          # local status only — INSTANT, no network (default)
-repo-check fetch        # refresh remote refs first (throttled), then report
-repo-check run --json   # machine-readable report on stdout
-repo-check run --all    # include clean repos
-repo-check list         # list discovered repos
+repo-check run            # local status only — INSTANT, no network (default)
+repo-check fetch          # refresh remote refs first (throttled), then report
+repo-check fetch dotfiles # refresh just one repo, by name…
+repo-check fetch .        # …or by path (handy from inside the repo)
+repo-check run --json     # machine-readable report on stdout
+repo-check run --all      # include clean repos
+repo-check list           # list discovered repos
 ```
 
 `run` still reports ahead/behind, using the last-known remote refs — so it's
 the right command for manual checks and anything that reads often (menus,
 prompts). Run `fetch` (typically on a timer) when you want that remote data
 refreshed. Both write `report.json`.
+
+`fetch` takes optional repo targets (paths or names, several allowed) and then
+refreshes only those — the report still covers every discovered repo, with the
+rest keeping their last-known remote data. A target that matches nothing is an
+error before any network traffic.
 
 ## Output contract: `report.json`
 
@@ -82,6 +89,7 @@ with `$REPO_CHECK_STATE`). This is the stable interface other tools consume:
       "short": "~7 ?2 ↑1", "branch": "main", "upstream": "origin/main",
       "staged": 0, "unstaged": 7, "untracked": 2, "conflicts": 0,
       "ahead": 1, "behind": 0, "stash": 0,
+      "fetched_at": "2026-06-08T00:10:00-04:00",
       "detached": false, "no_commits": false, "notes": [], "error": null
     }
   ]
@@ -91,17 +99,22 @@ with `$REPO_CHECK_STATE`). This is the stable interface other tools consume:
 - `dirty` is true for any repo that isn't fully in sync; `short` is a compact
   human summary of what's off. Mapping these to colours/icons is the consumer's
   job, not the tool's.
-- `generated_at` is when this report was produced; `fetched_at` is when the
-  ahead/behind data was last refreshed (carried forward across `run`s, updated
-  by `fetch`). Consumers can show "remote data as of …".
+- `generated_at` is when this report was produced; `summary.fetched_at` is when
+  ahead/behind data was last refreshed for **all** repos (carried forward
+  across `run`s and targeted fetches, updated by a full `fetch`). Consumers can
+  show "remote data as of …".
+- Each repo's own `fetched_at` is when **that repo's** remote data was last
+  refreshed — a targeted `repo-check fetch <repo>` advances only this. `null`
+  means never (or the fetch failed and nothing fresher is known).
 
 ## Why it won't flood a git server
 
 Only `fetch` touches the network, and it's deliberately gentle:
 
 - **Sequential** — never parallel.
-- `fetch.delay` + `fetch.jitter` — a small randomised sleep after every fetch.
+- `fetch.delay` + `fetch.jitter` — a small randomised sleep between fetches.
   This is the rate lever; an `N`-repos fetch takes at least ~`N ×` this.
+  (A single targeted fetch sleeps not at all.)
 - `fetch.timeout` — a hanging remote is skipped, not retried.
 - `run` does **zero** network — use it for everything that doesn't need fresh
   ahead/behind.
@@ -119,12 +132,13 @@ unattended, while your manual `run`s stay instant.
 Notification/UI lives **outside this repo**, consuming `report.json`. On
 Michael's Arch/i3 setup that's in `~/dotfiles`:
 
-- `bin/repo-check-notify` — runs the tool, maps `summary.dirty` to a
+- `bin/repo-check-alert` — reads `report.json`, maps the dirty repos to a
   colour, and sets/clears a polybar alert. The **only** tool↔desktop bridge.
 - `bin/repo-check-menu` / `bin/repo-check-popup` — jgmenu listing dirty
-  repos (read from `report.json`); selecting one opens kitty there.
-- `systemd/user/repo-check.{service,timer}` — daily timer that runs
-  `repo-check-notify` (which calls `repo-check fetch`).
+  repos (read from `report.json`); selecting one opens kitty there, and a
+  "Refresh repo" submenu runs `repo-check fetch <repo>` for a single entry.
+- `systemd/user/repo-check.{service,timer}` — timer that runs
+  `repo-check fetch`; the alert re-derives from `report.json` afterwards.
 
 The dependency points one way: dotfiles → tool. Swapping polybar for dunst,
 email, etc. means writing a different consumer of `report.json` and changing
